@@ -32,6 +32,8 @@ bench = []
 # Research-only: loads a user-supplied unpacked browser extension. Off by default
 # because the shipping contract keeps Spotify's player and ads untouched.
 ublock = []
+# Optional OS-native title bar; removes the separate chrome WebView.
+native-chrome = []
 
 [profile.release]
 opt-level = 2

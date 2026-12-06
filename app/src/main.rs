@@ -49,7 +49,8 @@ use wry::{
 const APP_NAME: &str = "Rustify";
 const APP_VERSION: &str = "0.3.0";
 const START_URL: &str = "https://open.spotify.com/";
-const BAR_HEIGHT: f64 = 40.0;
+// Native chrome uses the OS caption, which is outside the client area.
+const BAR_HEIGHT: f64 = if cfg!(feature = "native-chrome") { 0.0 } else { 40.0 };
 const HYDRATE_TRIM: Duration = Duration::from_secs(30);
 const PAUSE_DEBOUNCE: Duration = Duration::from_secs(25);
 const TRIM_INTERVAL: Duration = Duration::from_secs(120);
@@ -426,10 +427,16 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     let window = window_builder.build(&event_loop)?;
 
-    // Keep the native resize border and shadow, but remove the Windows caption so the
-    // WebView title bar is the only chrome the user sees.
-    strip_caption(&window);
-    correct_client_size(&window, saved_width, saved_height);
+    if cfg!(feature = "native-chrome") {
+        // The Windows caption supplies drag, snap, minimize, maximize and close.
+        apply_window_appearance(&window);
+        log("chrome_mode=native");
+    } else {
+        // Keep the resize border and shadow, but remove the Windows caption.
+        strip_caption(&window);
+        correct_client_size(&window, saved_width, saved_height);
+        log("chrome_mode=webview");
+    }
 
     let mut context = WebContext::new(Some(data_dir.join("WebView2")));
     let mut browser_args = String::from(
@@ -530,41 +537,47 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    let bar_rect = chrome_rect(0.0, 0.0, logical.width.max(1.0), BAR_HEIGHT);
-    let bar_html = if start_maximized {
-        BAR_HTML.replacen("<body>", "<body class=\"maximized\">", 1)
+    let bar: Option<WebView> = if cfg!(feature = "native-chrome") {
+        log("chrome_bar_skipped");
+        None
     } else {
-        BAR_HTML.to_string()
+        let bar_rect = chrome_rect(0.0, 0.0, logical.width.max(1.0), BAR_HEIGHT);
+        let bar_html = if start_maximized {
+            BAR_HTML.replacen("<body>", "<body class=\"maximized\">", 1)
+        } else {
+            BAR_HTML.to_string()
+        };
+        let proxy_bar = proxy.clone();
+        #[allow(unused_mut)]
+        let mut bar_builder = WebViewBuilder::new_with_web_context(&mut context)
+            .with_html(bar_html)
+            .with_bounds(bar_rect)
+            .with_theme(Theme::Dark)
+            .with_background_color((0, 0, 0, 255))
+            .with_additional_browser_args(&browser_args)
+            .with_ipc_handler(move |request| {
+                let event = match request.body().as_str() {
+                    "drag" => Some(UserEvent::Drag),
+                    "minimize" => Some(UserEvent::Minimize),
+                    "toggle-max" => Some(UserEvent::ToggleMax),
+                    "close" => Some(UserEvent::Close),
+                    _ => None,
+                };
+                if let Some(event) = event {
+                    let _ = proxy_bar.send_event(event);
+                }
+            });
+
+        #[cfg(feature = "ublock")]
+        if ublock_ext.is_some() {
+            bar_builder = bar_builder.with_environment(webview.environment());
+            log("ublock_chrome_environment_shared");
+        }
+
+        let bar = bar_builder.build_as_child(&window)?;
+        log("chrome_bar_ready");
+        Some(bar)
     };
-    let proxy_bar = proxy.clone();
-    #[allow(unused_mut)]
-    let mut bar_builder = WebViewBuilder::new_with_web_context(&mut context)
-        .with_html(bar_html)
-        .with_bounds(bar_rect)
-        .with_theme(Theme::Dark)
-        .with_background_color((0, 0, 0, 255))
-        .with_additional_browser_args(&browser_args)
-        .with_ipc_handler(move |request| {
-            let event = match request.body().as_str() {
-                "drag" => Some(UserEvent::Drag),
-                "minimize" => Some(UserEvent::Minimize),
-                "toggle-max" => Some(UserEvent::ToggleMax),
-                "close" => Some(UserEvent::Close),
-                _ => None,
-            };
-            if let Some(event) = event {
-                let _ = proxy_bar.send_event(event);
-            }
-        });
-
-    #[cfg(feature = "ublock")]
-    if ublock_ext.is_some() {
-        bar_builder = bar_builder.with_environment(webview.environment());
-        log("ublock_chrome_environment_shared");
-    }
-
-    let bar = bar_builder.build_as_child(&window)?;
-    log("chrome_bar_ready");
 
     if let Err(error) = watch_audio(&webview, proxy.clone()) {
         log(format!("audio_watch_error={error}"));
@@ -622,20 +635,22 @@ fn run() -> Result<(), Box<dyn Error>> {
                 event: WindowEvent::Resized(_),
                 ..
             } => {
-                layout(&window, &webview, Some(&bar));
+                layout(&window, &webview, bar.as_ref());
                 let maximized = window.is_maximized();
                 if maximized != last_maximized {
                     last_maximized = maximized;
-                    let _ = bar.evaluate_script(&format!(
-                        "window.setMaximized && window.setMaximized({maximized})"
-                    ));
+                    if let Some(bar) = bar.as_ref() {
+                        let _ = bar.evaluate_script(&format!(
+                            "window.setMaximized && window.setMaximized({maximized})"
+                        ));
+                    }
                 }
             }
             Event::WindowEvent {
                 event: WindowEvent::ScaleFactorChanged { .. },
                 ..
             } => {
-                layout(&window, &webview, Some(&bar));
+                layout(&window, &webview, bar.as_ref());
             }
             Event::UserEvent(UserEvent::Show) => {
                 show_window(&window);
@@ -693,7 +708,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
 
         if !no_trim {
-            policy.tick(&webview, Some(&bar));
+            policy.tick(&webview, bar.as_ref());
         }
         if let Some(deadline) = policy.next_deadline() {
             *control_flow = ControlFlow::WaitUntil(deadline);
@@ -913,6 +928,13 @@ fn strip_caption(window: &Window) {
             0,
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
+    }
+    apply_window_appearance(window);
+}
+
+fn apply_window_appearance(window: &Window) {
+    let hwnd = HWND(window.hwnd() as _);
+    unsafe {
         let dark = 1i32;
         let _ = DwmSetWindowAttribute(
             hwnd,
