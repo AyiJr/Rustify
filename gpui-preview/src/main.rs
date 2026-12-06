@@ -1,7 +1,7 @@
 mod media;
 mod clock;
 mod browser;
-use gpui::{div, prelude::*, px, relative, rgb, size, App, Application, Bounds, Context, SharedString, Window, WindowBounds, WindowOptions};
+use gpui::{canvas, img, div, prelude::*, px, relative, rgb, size, App, Application, Bounds, Context, SharedString, Window, WindowBounds, WindowOptions};
 use media::{Command, State};
 use std::{cell::Cell, rc::Rc, sync::mpsc::SyncSender, time::{Duration, Instant, SystemTime}};
 
@@ -22,17 +22,39 @@ fn time_label(seconds: u64) -> String {
     }
 }
 
-fn timeline_bar(timeline: Option<clock::DisplayTimeline>, accent: u32) -> impl IntoElement {
+fn artwork(track: Option<&media::Track>, side: f32) -> impl IntoElement {
+    let base = div().size(px(side)).flex_none().rounded_md().overflow_hidden().bg(rgb(CARD))
+        .flex().items_center().justify_center();
+    if let Some(image) = track.and_then(|t| t.artwork.clone()) {
+        base.child(img(image).size_full())
+    } else { base.child("♫") }
+}
+
+fn timeline_bar(id: &'static str, timeline: Option<clock::DisplayTimeline>, accent: u32, track: Option<&media::Track>, cx: &mut Context<Preview>) -> impl IntoElement {
     let (elapsed, total, fraction) = match timeline {
         Some(t) => (time_label(t.elapsed_ms / 1000), time_label(t.total_ms / 1000),
             (t.elapsed_ms as f32 / t.total_ms.max(1) as f32).clamp(0., 1.)),
         None => ("--:--".into(), "--:--".into(), 0.),
     };
-    div().w_full().flex().items_center().gap_2().text_xs().text_color(rgb(MUTED))
-        .child(elapsed)
-        .child(div().flex_1().min_w_0().h(px(4.)).rounded_md().bg(rgb(CARD))
+    let seek = track.filter(|t| t.can_seek).cloned().zip(timeline);
+    let bounds = Rc::new(Cell::new(None::<Bounds<gpui::Pixels>>));
+    let captured = bounds.clone();
+    let mut bar = div().id(id).relative().flex_1().min_w_0().h(px(16.)).flex().items_center()
+        .child(div().w_full().h(px(4.)).rounded_md().bg(rgb(CARD))
             .child(div().w(relative(fraction)).h_full().rounded_md().bg(rgb(accent))))
-        .child(total)
+        .child(canvas(move |b, _, _| captured.set(Some(b)), |_, _, _, _| {}).absolute().size_full());
+    if let Some((expected, time)) = seek {
+        bar = bar.cursor_pointer().on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+            if let Some(b) = bounds.get() {
+                if b.size.width > px(0.) {
+                    let fraction = ((e.position.x - b.origin.x) / b.size.width).clamp(0., 1.);
+                    this.command(Command::Seek { expected: expected.clone(), elapsed_ms: (fraction as f64 * time.total_ms as f64).round() as u64 }, cx);
+                }
+            }
+        }));
+    }
+    div().w_full().flex().items_center().gap_2().text_xs().text_color(rgb(MUTED))
+        .child(elapsed).child(bar).child(total)
 }
 
 struct Preview { page: usize, accent: usize, state: State, tx: SyncSender<Command>, feedback: Option<String>, browser: Option<browser::Browser>, browser_error: Option<String>, browser_loading: Rc<Cell<bool>>, extension_snapshot: String, display_timeline: Option<clock::DisplayTimeline>, _resize: gpui::Subscription }
@@ -121,7 +143,7 @@ impl Render for Preview {
         let accent = ACCENTS[self.accent];
         let mut sidebar = div().w(px(browser::SIDEBAR)).flex_none().flex().flex_col().gap_2().p_4().bg(rgb(PANEL))
             .child(div().text_xl().text_color(rgb(accent)).child("Rustify"))
-            .child(div().text_sm().text_color(rgb(MUTED)).mb_4().child("NATIVE / PHASE 3A FIX 2"));
+            .child(div().text_sm().text_color(rgb(MUTED)).mb_4().child("NATIVE / PHASE 3B"));
         for (i, label) in TABS.iter().enumerate() {
             sidebar = sidebar.child(div().id(("nav", i)).p_3().rounded_md().cursor_pointer()
                 .bg(rgb(if i == self.page { CARD } else { PANEL }))
@@ -154,11 +176,11 @@ impl Render for Preview {
             1 => { content = content.child(div().text_color(rgb(MUTED)).child("Your real library and search are available in the Spotify tab. Native library synchronization is not implemented yet.")); }
             2 => {
                 if let Some(track) = &self.state.attached {
-                    content = content.child(div().size(px(170.)).rounded_lg().bg(rgb(CARD)).flex().items_center().justify_center().text_2xl().child("♫"))
+                    content = content.child(artwork(Some(track), 170.))
                         .child(div().text_xl().child(track.title.clone())).child(track.artist.clone())
                         .child(div().text_color(rgb(MUTED)).child(track.album.clone()))
-                        .child(div().w_full().max_w(px(520.)).child(timeline_bar(self.display_timeline, accent)))
-                        .child(div().text_sm().text_color(rgb(MUTED)).child(if track.timeline.is_some() { "Live estimated position, synchronized with the media session (read only)." } else { "This media session does not expose a timeline." }))
+                        .child(div().w_full().max_w(px(520.)).child(timeline_bar("detail-timeline", self.display_timeline, accent, Some(track), cx)))
+                        .child(div().text_sm().text_color(rgb(MUTED)).child(if track.timeline.is_some() { if track.can_seek { "Click the timeline to seek. Position is synchronized with the media session." } else { "Live position (read only): this session does not allow seeking." } } else { "This media session does not expose a timeline." }))
                         .child(div().text_sm().text_color(rgb(MUTED)).child(track.source.clone()));
                 } else { content = content.child(div().text_color(rgb(MUTED)).child("Attach a media session from Home first.")); }
             }
@@ -225,13 +247,13 @@ impl Render for Preview {
             controls = controls.child(btn);
         }
         let player = div().h(px(browser::PLAYER)).flex_none().bg(rgb(PANEL)).flex().items_center().gap_4().px_4()
-            .child(div().size(px(48.)).rounded_md().bg(rgb(CARD)).flex().items_center().justify_center().child("♫"))
+            .child(artwork(t, 48.))
             .child(div().w(px(190.)).min_w_0().flex().flex_col()
                 .child(t.map(|x| x.title.clone()).unwrap_or_else(|| "Not connected".into()))
                 .child(div().text_sm().text_color(rgb(MUTED)).child(t.map(|x| x.artist.clone()).unwrap_or_default())))
             .child(div().flex_1().min_w_0().flex().flex_col().items_center().justify_center().gap_1()
                 .child(controls)
-                .child(div().w_full().max_w(px(420.)).child(timeline_bar(self.display_timeline, accent))))
+                .child(div().w_full().max_w(px(420.)).child(timeline_bar("footer-timeline", self.display_timeline, accent, t, cx))))
             .child(div().text_sm().text_color(rgb(MUTED)).child(if t.is_none() { "OFFLINE" } else if playing { "LIVE / Playing" } else { "LIVE / Not playing" }));
         div().size_full().flex().flex_col().bg(rgb(BG)).text_color(rgb(TEXT))
             .child(div().flex_1().min_h_0().flex().child(sidebar).child(content)).child(player)

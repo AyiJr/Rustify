@@ -81,3 +81,9 @@ If WebView startup fails, copy the native error message; if the application free
 - One user-visible window, not one OS process: WebView2 creates browser subprocesses. The native bar and the web player's own controls both exist at this stage.
 - Native Library is a placeholder. Search, playlists, and authentication remain in the official web player. Media controls depend on Windows reporting the selected session. Explicit attach is required, with no automatic switching to other players.
 - No Phase 1 memory-trimming, tray, single-instance lock, or installer integration is carried into the GPUI preview yet. Run only one preview at a time. No benchmark or ad-free guarantee.
+
+## Phase 3B experimental
+- Album artwork from the attached Windows media session (PNG/JPEG/WebP up to 4 MiB); cached per track, fallback music glyph if unavailable. No external requests or account token access.
+- Click either timeline to seek when the session advertises position control. The worker validates track identity and current allowed seek bounds, and the display waits for actual position reports. No dragging yet.
+- Existing clock, browser profile, and browser code unchanged. Storage_Streams Windows feature added.
+- Windows compilation/runtime untested; verify with cargo run --manifest-path .\gpui-preview\Cargo.toml --release.

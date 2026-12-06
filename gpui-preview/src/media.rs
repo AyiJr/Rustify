@@ -1,5 +1,5 @@
 use std::{sync::{mpsc::{self, Receiver, RecvTimeoutError, SyncSender}, Arc, Mutex}, thread, time::Duration};
-use windows::{core::Result, Media::Control::{GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager, GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status}, Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED}};
+use windows::{Storage::Streams::{Buffer, DataReader, InputStreamOptions}, core::Result, Media::Control::{GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager, GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status}, Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED}};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Track {
@@ -12,6 +12,8 @@ pub struct Track {
     pub can_toggle: bool,
     pub can_next: bool,
     pub can_prev: bool,
+    pub can_seek: bool,
+    pub artwork: Option<Arc<gpui::Image>>,
 }
 // Preserve source precision and UTC timestamp for the native display clock.
 use crate::clock::Timeline;
@@ -41,7 +43,7 @@ impl Default for State {
     fn default() -> Self { Self { candidate: None, attached: None, message: "Looking for Windows media sessions…".into(), revision: 0 } }
 }
 #[derive(Clone, Debug)]
-pub enum Command { Attach(Track), Detach, Toggle, Next, Previous }
+pub enum Command { Attach(Track), Detach, Toggle, Next, Previous, Seek { expected: Track, elapsed_ms: u64 } }
 pub type Shared = Arc<Mutex<State>>;
 
 pub fn start() -> (SyncSender<Command>, Shared) {
@@ -60,13 +62,34 @@ impl Apartment {
     fn init() -> Result<Self> { unsafe { RoInitialize(RO_INIT_MULTITHREADED)?; } Ok(Self) }
 }
 impl Drop for Apartment { fn drop(&mut self) { unsafe { RoUninitialize(); } } }
-fn read(session: &Session) -> Result<Track> {
+// Read only a bounded thumbnail already published by the selected media session.
+fn thumbnail(props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties) -> Option<Arc<gpui::Image>> {
+    let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.join().ok()?;
+    let len = stream.Size().ok()?;
+    if len == 0 || len > 4 * 1024 * 1024 { return None; }
+    let input = stream.GetInputStreamAt(0).ok()?;
+    let buffer = Buffer::Create(len as u32).ok()?;
+    let data = input.ReadAsync(&buffer, len as u32, InputStreamOptions::None).ok()?.join().ok()?;
+    if data.Length().ok()? as u64 != len { return None; }
+    let reader = DataReader::FromBuffer(&data).ok()?;
+    let mut bytes = vec![0; len as usize];
+    reader.ReadBytes(&mut bytes).ok()?;
+    let format = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { gpui::ImageFormat::Png }
+        else if bytes.starts_with(&[0xff, 0xd8, 0xff]) { gpui::ImageFormat::Jpeg }
+        else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" { gpui::ImageFormat::Webp }
+        else { return None; };
+    Some(Arc::new(gpui::Image::from_bytes(format, bytes)))
+}
+fn same_track(a: &Track, b: &Track) -> bool {
+    a.source == b.source && a.title == b.title && a.artist == b.artist && a.album == b.album
+}
+fn read(session: &Session, cached: Option<&Track>, with_art: bool) -> Result<Track> {
     let props = session.TryGetMediaPropertiesAsync()?.join()?;
     let playback = session.GetPlaybackInfo()?;
     let controls = playback.Controls()?;
     let rate = playback.PlaybackRate().ok().and_then(|r| r.Value().ok())
         .filter(|r| r.is_finite() && *r > 0.0 && *r <= 16.0).unwrap_or(1.0);
-    Ok(Track {
+    let mut track = Track {
         source: session.SourceAppUserModelId()?.to_string_lossy(),
         title: props.Title()?.to_string_lossy(), artist: props.Artist()?.to_string_lossy(), album: props.AlbumTitle()?.to_string_lossy(),
         playing: playback.PlaybackStatus()? == Status::Playing,
@@ -74,11 +97,18 @@ fn read(session: &Session) -> Result<Track> {
         can_toggle: controls.IsPlayPauseToggleEnabled().unwrap_or(false),
         can_next: controls.IsNextEnabled().unwrap_or(false),
         can_prev: controls.IsPreviousEnabled().unwrap_or(false),
-    })
+        can_seek: controls.IsPlaybackPositionEnabled().unwrap_or(false), artwork: None,
+    };
+    if with_art {
+        track.artwork = if let Some(old) = cached.filter(|old| same_track(old, &track)) {
+            old.artwork.clone()
+        } else { thumbnail(&props) };
+    }
+    Ok(track)
 }
 fn current(manager: &Manager) -> Option<(Session, Track)> {
     let session = manager.GetCurrentSession().ok()?;
-    let track = read(&session).ok()?;
+    let track = read(&session, None, false).ok()?;
     Some((session, track))
 }
 fn run(rx: Receiver<Command>, output: &Shared) -> Result<()> {
@@ -86,10 +116,12 @@ fn run(rx: Receiver<Command>, output: &Shared) -> Result<()> {
     let manager = Manager::RequestAsync()?.join()?;
     let mut selected: Option<Session> = None;
     let mut revision = 0_u64;
+    let mut artwork_cache: Option<Track> = None;
     let mut message = String::from("Play a song in the embedded Spotify tab, then attach the matching session.");
     loop {
         let candidate = current(&manager).map(|(_, track)| track);
-        let attached = selected.as_ref().and_then(|session| read(session).ok());
+        let attached = selected.as_ref().and_then(|session| read(session, artwork_cache.as_ref(), true).ok());
+        artwork_cache = attached.clone();
         if selected.is_some() && attached.is_none() {
             selected = None;
             message = "Session unavailable; attach again when playback resumes.".into();
@@ -106,6 +138,7 @@ fn run(rx: Receiver<Command>, output: &Shared) -> Result<()> {
                 if let Some((session, actual)) = current(&manager) {
                     if actual.source == expected.source && actual.title == expected.title && actual.artist == expected.artist {
                         selected = Some(session);
+                        artwork_cache = None;
                         message = "Connected to the selected Windows media session.".into();
                     } else { message = "Active media changed. Check the new source and attach again.".into(); }
                 } else { message = "No active media session available.".into(); }
@@ -114,11 +147,22 @@ fn run(rx: Receiver<Command>, output: &Shared) -> Result<()> {
             action => {
                 if let Some(session) = selected.as_ref() {
                     let result = (|| -> Result<Option<bool>> {
-                        let state = read(session)?;
+                        let state = read(session, None, false)?;
                         Ok(match action {
                             Command::Toggle if state.can_toggle => Some(session.TryTogglePlayPauseAsync()?.join()?),
                             Command::Next if state.can_next => Some(session.TrySkipNextAsync()?.join()?),
                             Command::Previous if state.can_prev => Some(session.TrySkipPreviousAsync()?.join()?),
+                            Command::Seek { expected, elapsed_ms } if state.can_seek && same_track(&expected, &state) => {
+                                let t = session.GetTimelineProperties()?;
+                                let start = t.StartTime()?.Duration;
+                                let end = t.EndTime()?.Duration;
+                                let min = t.MinSeekTime()?.Duration.max(start);
+                                let max = t.MaxSeekTime()?.Duration.min(end);
+                                if max <= min { None } else {
+                                    let target = start.saturating_add((elapsed_ms.min(i64::MAX as u64 / 10_000) as i64) * 10_000).clamp(min, max);
+                                    Some(session.TryChangePlaybackPositionAsync(target)?.join()?)
+                                }
+                            }
                             _ => None,
                         })
                     })();
