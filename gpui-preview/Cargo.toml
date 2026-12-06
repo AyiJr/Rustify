@@ -1,9 +1,12 @@
 [package]
 name = "rustify-gpui-preview"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 publish = false
 
 [dependencies]
 gpui = "=0.2.2"
 windows = { version = "=0.62.2", features = ["Media_Control", "Foundation", "Win32_System_WinRT"] }
+wry = "=0.57.4"
+url = "2"
+webview2-com = "=0.39.1"

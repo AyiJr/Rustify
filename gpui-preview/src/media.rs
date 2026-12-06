@@ -8,9 +8,27 @@ pub struct Track {
     pub artist: String,
     pub album: String,
     pub playing: bool,
+    pub timeline: Option<Timeline>,
     pub can_toggle: bool,
     pub can_next: bool,
     pub can_prev: bool,
+}
+// Preserve source precision and UTC timestamp for the native display clock.
+use crate::clock::Timeline;
+fn timeline(session: &Session, rate_milli: u32) -> Option<Timeline> {
+    let t = session.GetTimelineProperties().ok()?;
+    let start = t.StartTime().ok()?.Duration;
+    let end = t.EndTime().ok()?.Duration;
+    let pos = t.Position().ok()?.Duration;
+    let duration = end.checked_sub(start)?;
+    if duration < 10_000_000 { return None; }
+    let elapsed = pos.saturating_sub(start).clamp(0, duration);
+    Some(Timeline {
+        position_ms: (elapsed / 10_000) as u64,
+        duration_ms: (duration / 10_000) as u64,
+        updated_ticks: t.LastUpdatedTime().ok().map(|value| value.UniversalTime),
+        rate_milli,
+    })
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
@@ -46,10 +64,13 @@ fn read(session: &Session) -> Result<Track> {
     let props = session.TryGetMediaPropertiesAsync()?.join()?;
     let playback = session.GetPlaybackInfo()?;
     let controls = playback.Controls()?;
+    let rate = playback.PlaybackRate().ok().and_then(|r| r.Value().ok())
+        .filter(|r| r.is_finite() && *r > 0.0 && *r <= 16.0).unwrap_or(1.0);
     Ok(Track {
         source: session.SourceAppUserModelId()?.to_string_lossy(),
         title: props.Title()?.to_string_lossy(), artist: props.Artist()?.to_string_lossy(), album: props.AlbumTitle()?.to_string_lossy(),
         playing: playback.PlaybackStatus()? == Status::Playing,
+        timeline: timeline(session, (rate * 1000.0).round() as u32),
         can_toggle: controls.IsPlayPauseToggleEnabled().unwrap_or(false),
         can_next: controls.IsNextEnabled().unwrap_or(false),
         can_prev: controls.IsPreviousEnabled().unwrap_or(false),
@@ -65,7 +86,7 @@ fn run(rx: Receiver<Command>, output: &Shared) -> Result<()> {
     let manager = Manager::RequestAsync()?.join()?;
     let mut selected: Option<Session> = None;
     let mut revision = 0_u64;
-    let mut message = String::from("Play a song in Rustify Phase 1, then attach the matching session.");
+    let mut message = String::from("Play a song in the embedded Spotify tab, then attach the matching session.");
     loop {
         let candidate = current(&manager).map(|(_, track)| track);
         let attached = selected.as_ref().and_then(|session| read(session).ok());
