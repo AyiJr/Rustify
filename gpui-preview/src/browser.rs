@@ -1,4 +1,4 @@
-//! UI-thread-owned WebView2 child. No cookie/token extraction or page injection.
+//! UI-thread-owned WebView2 child. No cookie/token extraction; explicit visible-link snapshot only.
 use gpui::Window;
 use wry::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
 use std::{error::Error, path::{Path, PathBuf}, sync::{Arc, Mutex}};
@@ -128,6 +128,27 @@ impl Browser {
     pub fn open_start(&self) -> wry::Result<()> {
         eprintln!("[webview] return to Spotify home");
         self.view.load_url(START)
+    }
+    pub fn capture_visible(&self, callback: impl Fn(String) + Send + 'static) -> Result<(), Box<dyn Error>> {
+        if !self.visible { return Err("Open the Spotify tab before capturing visible links.".into()); }
+        let current = Url::parse(&self.view.url()?)?;
+        if current.scheme() != "https" || current.host_str() != Some("open.spotify.com") || current.port().is_some() {
+            return Err("Only the Spotify music page can be captured.".into());
+        }
+        self.view.evaluate_script_with_callback(crate::library::CAPTURE, callback)?;
+        Ok(())
+    }
+    pub fn open_music_url(&self, target: &str) -> wry::Result<()> {
+        self.view.load_url(target)
+    }
+    pub fn request_page_play(&self, path: &str, callback: impl Fn(String) + Send + 'static) -> Result<(), Box<dyn Error>> {
+        let current = Url::parse(&self.view.url()?)?;
+        if current.scheme() != "https" || current.host_str() != Some("open.spotify.com") || current.port().is_some() {
+            return Err("Spotify is not on its music page.".into());
+        }
+        let script = crate::library::play_script(path).ok_or("Unsupported play target")?;
+        self.view.evaluate_script_with_callback(&script, callback)?;
+        Ok(())
     }
     pub fn is_visible(&self) -> bool { self.visible }
     pub fn extension_status(&self) -> String {

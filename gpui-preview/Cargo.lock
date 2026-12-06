@@ -5189,9 +5189,10 @@ dependencies = [
 
 [[package]]
 name = "rustify-gpui-preview"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "gpui",
+ "serde_json",
  "url",
  "webview2-com",
  "windows 0.62.2",
