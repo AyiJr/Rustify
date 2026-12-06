@@ -1,19 +1,27 @@
-# Rustify Native — Phase 2A
+# Rustify Native — Phase 2B (Windows media companion)
 
-An independent GPUI 0.2.2 layout prototype for the Phase 1 repository. It does not modify `app/` or its Cargo.lock. No browser, Spotify access, filtering, or real audio playback is implemented here. All track data and playback state are illustrative. Navigation, track selection, previous/next, play/pause state, and accent switching are local interactive controls.
+Experimental source-only update for the existing `gpui-preview/` folder. It replaces the simulated player with a Windows Global System Media Transport Controls (GSMTC) bridge. The Phase 1 `app/` folder is NOT modified. No browser profile, tokens, cookies, or Spotify API are read. No filtering changes are included.
 
-## Windows smoke test
+## Build and test (Windows)
 
-Extract the ZIP in the repository root so that `gpui-preview/` sits next to `app/`. From the repository root in PowerShell:
+1. Close the GPUI preview. Commit Phase 2A if desired. Extract the ZIP into the repository root and replace matching files in `gpui-preview/`. Keep your existing `Cargo.lock` if present. Cargo updates it when required.
+2. Start your working Phase 1 Rustify using your usual command, sign in if needed, and play a song. Close/pause unrelated media apps. Verify Windows can see the track in its media controls.
+3. From the repository root run:
 
 ```powershell
 cargo run --manifest-path .\gpui-preview\Cargo.toml --release
 ```
 
-The first run generates a separate Cargo.lock. Commit it once the build succeeds. Rust/MSVC/Windows SDK and a supported graphics driver are needed. If the compiler reports an additional missing tool or a minimum Rust version, use that exact error to diagnose before changing the working Phase 1 build. No `--locked` on the first run.
+4. Home shows the current Windows media session when available. Verify title, artist and source; click **Attach this session** only when it matches Rustify. Open **Now playing** and test play/pause. Test next/previous only when enabled. Try changing tracks in Phase 1 and verify the GPUI metadata updates. Disconnect via Home when finished. Disconnect does not pause playback.
 
-Check Home/Library/Now playing/Settings, selecting a sample, Prev/Next/Play/Pause, accent cycling, resize, and closing. Music does not play in this prototype. Continue using the existing Phase 1 binary for your real account and music. The next technical milestone is a Windows WebView2 child-window proof of concept using an isolated test profile; do not migrate real account state until it is stable.
+## Limitations
 
-References: https://docs.rs/crate/gpui/0.2.2/source/examples/hello_world.rs and https://gpui-kit.com/docs/webview/.
+- Two separate applications/windows, not an embedded WebView2. Phase 1 must keep running.
+- Depends on WebView2 publishing a readable Windows media session. If Home shows no session, send a screenshot of the companion and Windows media controls. If the browser hosts multiple media sources, close unrelated media apps and verify the selected song before attaching. No automatic switching to another source.
+- Media player controls and skip limits are respected. No access to Spotify playlists/search, album art, or account settings. No new content filtering or adblock features.
+- The worker initializes WinRT on a separate thread, polls media state roughly once per second, and sends commands only on explicit user action. GPUI samples snapshots without blocking the GUI. The selected media session may need reattachment after restart.
+- Source reviewed against GPUI 0.2.2 and Windows 0.62.2 API docs, ZIP integrity checked. No Windows toolchain or runtime in the authoring environment; compile and actual WebView2 session availability are unverified.
 
-Validation: source reviewed against public examples, not compiled or run in Windows. No Rust toolchain was available in the authoring environment.
+## Rollback
+
+Restore `gpui-preview/` from your Phase 2A commit. Phase 1 does not need rebuilding. Do not delete your working Phase 1 or its browser data.
